@@ -5,6 +5,7 @@ import {
 } from 'lucide-react'
 import {
   ICONS, todayKey, scheduledOn, currentStreak, longestStreak, isDone, uid, haptic,
+  mondayDow, parseKey, WEEK_LABELS,
 } from './helpers'
 
 export default function HabitDetail({
@@ -21,7 +22,7 @@ export default function HabitDetail({
   // Completion rate over scheduled days since creation
   let sched = 0, done = 0
   const start = new Date(habit.createdAt || Date.now())
-  const cur = new Date(start)
+  const cur = new Date(start.getFullYear(), start.getMonth(), start.getDate())
   const today = new Date()
   while (cur <= today) {
     if (scheduledOn(habit, cur)) {
@@ -34,7 +35,7 @@ export default function HabitDetail({
 
   // Heatmap grid for the visible month
   const year = month.getFullYear(), m = month.getMonth()
-  const firstDow = new Date(year, m, 1).getDay()
+  const firstDow = mondayDow(new Date(year, m, 1))
   const daysInMonth = new Date(year, m + 1, 0).getDate()
   const monthName = month.toLocaleString('default', { month: 'long', year: 'numeric' })
 
@@ -87,7 +88,7 @@ export default function HabitDetail({
           </button>
         </div>
         <div className="cal-grid" style={{ marginBottom: 8 }}>
-          {['S', 'M', 'T', 'W', 'T', 'F', 'S'].map((d, i) => (
+          {WEEK_LABELS.map((d, i) => (
             <div key={i} className="t-caption" style={{ textAlign: 'center' }}>{d}</div>
           ))}
         </div>
@@ -166,7 +167,7 @@ function DayEditor({ habit, dateKey, done, entry, onClose, onToggleDone, onSaveE
   const [note, setNote] = useState(entry.note || '')
   const [checklist, setChecklist] = useState(entry.checklist || [])
   const [newItem, setNewItem] = useState('')
-  const d = new Date(dateKey)
+  const d = parseKey(dateKey)
   const Icon = ICONS[habit.icon] || ICONS.Droplets
 
   const persist = (nextNote, nextList) => onSaveEntry({ note: nextNote, checklist: nextList })

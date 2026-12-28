@@ -1,7 +1,7 @@
 import { useState, useRef, useEffect } from 'react'
 import {
   X, Plus, Check, Trash2, Calendar as CalIcon, Clock, Flag, Target,
-  Gift, ShoppingCart, ChevronRight, TrendingUp,
+  Gift, ShoppingCart, ChevronRight, TrendingUp, Droplet,
 } from 'lucide-react'
 import {
   PRIORITIES, PRIORITY_COLOR, TODO_REPEATS, COUNTDOWN_ICONS, GOAL_CATEGORIES,
@@ -327,29 +327,53 @@ export function CreatePlannerEvent({ onClose, onSave, editing, defaultDate, onDe
   const [start, setStart] = useState(editing?.start || '09:00')
   const [end, setEnd] = useState(editing?.end || '10:00')
   const [color, setColor] = useState(editing?.color || '#7C3AED')
+  const [errors, setErrors] = useState({})
+  const sent = useRef(false) // blocks a double tap from adding the event twice
+  const clear = (k) => setErrors(e => ({ ...e, [k]: null, form: null }))
+
+  const changeStart = (v) => {
+    setStart(v); clear('time')
+    if (v && end <= v) { // keep the end after the start
+      const [h, m] = v.split(':').map(Number)
+      setEnd(h < 23 ? `${String(h + 1).padStart(2, '0')}:${String(m).padStart(2, '0')}` : '23:59')
+    }
+  }
 
   const save = () => {
-    if (!title.trim()) return
-    onSave({ id: editing?.id || uid(), title: title.trim(), date, start, end, color,
+    if (sent.current) return
+    const e = {}
+    if (!title.trim()) e.title = 'Give your event a name.'
+    if (!date) e.date = 'Choose a date.'
+    if (!start || !end) e.time = 'Choose a start and an end time.'
+    else if (end <= start) e.time = 'The end time must be after the start time.'
+    setErrors(e)
+    if (Object.keys(e).length) return
+    sent.current = true
+    const ok = onSave({ id: editing?.id || uid(), title: title.trim(), date, start, end, color,
       createdAt: editing?.createdAt || new Date().toISOString() })
+    if (!ok) {
+      sent.current = false
+      setErrors({ form: "Couldn't save on this phone. Free up some storage and try again." })
+    }
   }
   const swatches = ['#7C3AED', '#EC4899', '#3B82F6', '#22C55E', '#FB923C', '#38BDF8']
   return (
     <Sheet onClose={onClose} title={editing ? 'Edit event' : 'New event'}>
-      <Field label="What's happening?">
-        <input className="input" autoFocus placeholder="e.g. Gym" value={title} onChange={e => setTitle(e.target.value)} />
+      <Field label="What's happening?" error={errors.title}>
+        <input className="input" autoFocus placeholder="e.g. Gym" value={title} onChange={e => { setTitle(e.target.value); clear('title') }} />
       </Field>
-      <Field label="Date">
-        <input type="date" className="input" value={date} onChange={e => setDate(e.target.value)} />
+      <Field label="Date" error={errors.date} hint={date && date < todayKey() ? 'This date is in the past.' : null}>
+        <input type="date" className="input" value={date} onChange={e => { setDate(e.target.value); clear('date') }} />
       </Field>
-      <div className="row" style={{ gap: 12 }}>
+      <div className="row" style={{ gap: 12, alignItems: 'flex-start' }}>
         <Field label="Start" style={{ flex: 1 }}>
-          <input type="time" className="input" value={start} onChange={e => setStart(e.target.value)} />
+          <input type="time" className="input" value={start} onChange={e => changeStart(e.target.value)} />
         </Field>
         <Field label="End" style={{ flex: 1 }}>
-          <input type="time" className="input" value={end} onChange={e => setEnd(e.target.value)} />
+          <input type="time" className="input" value={end} onChange={e => { setEnd(e.target.value); clear('time') }} />
         </Field>
       </div>
+      {errors.time && <p className="form-error" role="alert" style={{ marginTop: -10 }}>{errors.time}</p>}
       <Field label="Color">
         <div className="row" style={{ gap: 12 }}>
           {swatches.map(s => (
@@ -358,7 +382,8 @@ export function CreatePlannerEvent({ onClose, onSave, editing, defaultDate, onDe
           ))}
         </div>
       </Field>
-      <button className="btn-primary" disabled={!title.trim()} onClick={save} style={{ marginTop: 8 }}>
+      {errors.form && <p className="form-error" role="alert">{errors.form}</p>}
+      <button className="btn-primary" onClick={save} style={{ marginTop: 8 }}>
         {editing ? 'Save changes' : 'Add event'}
       </button>
       {editing && onDelete && (
@@ -414,11 +439,13 @@ export function Sheet({ onClose, title, children }) {
   )
 }
 
-export function Field({ label, children, style }) {
+export function Field({ label, children, style, error, hint }) {
   return (
-    <div style={{ marginBottom: 18, ...style }}>
+    <div style={{ marginBottom: 18, minWidth: 0, ...style }}>
       <label className="t-label" style={{ display: 'block', marginBottom: 8 }}>{label}</label>
       {children}
+      {error ? <p className="form-error" role="alert" style={{ margin: '6px 0 0' }}>{error}</p>
+        : hint ? <p className="t-caption" style={{ marginTop: 6 }}>{hint}</p> : null}
     </div>
   )
 }
@@ -434,6 +461,7 @@ export function CreateChooser({ onClose, onPick }) {
     { id: 'goal', label: 'Goal', icon: Target, color: '#22C55E', desc: 'Track progress' },
     { id: 'wish', label: 'Wishlist', icon: ShoppingCart, color: '#FB923C', desc: 'Something to buy' },
     { id: 'event', label: 'Schedule', icon: Clock, color: '#38BDF8', desc: 'Plan your day' },
+    { id: 'period', label: 'Period', icon: Droplet, color: '#EC4899', desc: 'Record the first day', wide: true },
   ]
   return (
     <Sheet onClose={onClose} title="What would you like to create?">
@@ -441,7 +469,7 @@ export function CreateChooser({ onClose, onPick }) {
         {opts.map(o => {
           const I = o.icon
           return (
-            <button key={o.id} className="chooser-btn" onClick={() => { haptic(); onPick(o.id) }}>
+            <button key={o.id} className={`chooser-btn ${o.wide ? 'chooser-wide' : ''}`} onClick={() => { haptic(); onPick(o.id) }}>
               <div className="chooser-ic" style={{ background: o.color + '20' }}>
                 <I size={24} color={o.color} />
               </div>

@@ -35,7 +35,7 @@ export default function CreateHabit({ onClose, onSave, editing }) {
       reminderOn, time, message,
       goalType, goalTarget: goalType === 'Simple Check' ? 1 : Number(goalTarget), goalUnit,
       createdAt: editing?.createdAt || new Date().toISOString(),
-      archived: false, paused: false,
+      archived: editing?.archived || false, paused: editing?.paused || false,
     }
     onSave(habit)
   }

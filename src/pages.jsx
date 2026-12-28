@@ -1,6 +1,5 @@
-import { useState } from 'react'
 import { ChevronLeft, ChevronRight, Plus, Clock, Check } from 'lucide-react'
-import { todayKey, prettyDate, daysUntil, mondayDow, WEEK_LABELS_FULL, haptic, ICONS, isDone, currentStreak, scheduledOn } from './helpers'
+import { todayKey, addDays, parseKey, byStart, daysUntil, mondayDow, WEEK_LABELS_FULL, haptic, ICONS, isDone, currentStreak } from './helpers'
 import { CountdownRow, GoalCard, WishRow, TodoCard, useLongPress } from './features'
 
 /* ============================================================
@@ -8,9 +7,11 @@ import { CountdownRow, GoalCard, WishRow, TodoCard, useLongPress } from './featu
    ============================================================ */
 export function PlannerTimeline({ planner, date, setDate, onAdd, onEditEvent, onLongEvent }) {
   const dayKey = todayKey(date)
-  const events = (planner || []).filter(e => e.date === dayKey).sort((a, b) => a.start.localeCompare(b.start))
+  const events = (planner || []).filter(e => e.date === dayKey).sort(byStart)
 
-  const shift = (n) => { const d = new Date(date); d.setDate(d.getDate() + n); setDate(d); haptic() }
+  const shift = (n) => { setDate(parseKey(addDays(dayKey, n))); haptic() }
+  const monday = addDays(dayKey, -mondayDow(date))
+  const week = WEEK_LABELS_FULL.map((name, i) => ({ name, key: addDays(monday, i) }))
   const isToday = dayKey === todayKey()
   const label = date.toLocaleDateString('default', { weekday: 'long', month: 'long', day: 'numeric' })
 
@@ -23,6 +24,23 @@ export function PlannerTimeline({ planner, date, setDate, onAdd, onEditEvent, on
           {isToday && <div className="t-caption" style={{ color: 'var(--purple)' }}>Today</div>}
         </div>
         <button onClick={() => shift(1)} style={{ padding: 6 }}><ChevronRight size={20} color="var(--text-2)" /></button>
+      </div>
+
+      {/* Mon → Sun strip: jump to any day of this week */}
+      <div className="rep-week" style={{ marginBottom: 16 }}>
+        {week.map(({ name, key }) => {
+          const on = key === dayKey
+          const has = (planner || []).some(e => e.date === key)
+          return (
+            <button key={key} className="pl-day" aria-pressed={on} onClick={() => { setDate(parseKey(key)); haptic() }}
+              style={on ? { background: 'var(--purple)', borderColor: 'var(--purple)', color: '#fff' }
+                : key === todayKey() ? { background: 'var(--purple-light)' } : {}}>
+              <span className="pl-day-name">{name}</span>
+              <span className="pl-day-num">{Number(key.slice(8))}</span>
+              <span className="pl-day-dot" style={{ background: has ? (on ? '#fff' : 'var(--purple)') : 'transparent' }} />
+            </button>
+          )
+        })}
       </div>
 
       {events.length === 0 ? (
@@ -160,30 +178,34 @@ export function HabitsPage({ habits, log, onAdd, onOpen, onToggle, onLongPress }
         </button>
       </div>
       {active.length === 0 && <EmptyCard emoji="🌸" title="No habits yet" text="Create your first habit to start building a routine." />}
-      {active.map(h => {
-        const dn = isDone(h, log)
-        const Icon = ICONS[h.icon] || ICONS.Droplets
-        const lp = useLongPress(() => onLongPress(h))
-        return (
-          <div key={h.id} className="habit-card" {...lp.handlers}
-            onClick={(e) => { if (!lp.suppressClick(e)) onOpen(h) }} role="button"
-            style={{ opacity: h.paused ? 0.55 : dn ? 0.72 : 1 }}>
-            <div className="habit-icon" style={{ background: h.color + '20' }}><Icon size={22} color={h.color} /></div>
-            <div style={{ flex: 1, minWidth: 0 }}>
-              <div className="t-habit" style={{ textDecoration: dn ? 'line-through' : 'none' }}>{h.name}</div>
-              <div className="t-caption">{h.paused ? '⏸ Paused · ' : ''}{h.repeat} · 🔥 {currentStreak(h, log)}</div>
-            </div>
-            {h.paused ? (
-              <span className="pri-pill" style={{ background: 'var(--lavender)', color: 'var(--text-2)' }}>Paused</span>
-            ) : (
-              <button className={`check-btn ${dn ? 'done' : ''}`} onClick={(e) => { e.stopPropagation(); haptic(); onToggle(h) }}
-                style={dn ? { background: h.color, borderColor: h.color } : {}}>
-                {dn ? <Check size={18} color="#fff" strokeWidth={3} /> : <Check size={16} color="var(--placeholder)" />}
-              </button>
-            )}
-          </div>
-        )
-      })}
+      {active.map(h => <HabitRow key={h.id} h={h} log={log} onOpen={onOpen} onToggle={onToggle} onLongPress={onLongPress} />)}
+    </div>
+  )
+}
+
+// Own component: useLongPress is a hook, and calling it inside .map() crashed
+// the whole screen as soon as the number of habits changed.
+function HabitRow({ h, log, onOpen, onToggle, onLongPress }) {
+  const dn = isDone(h, log)
+  const Icon = ICONS[h.icon] || ICONS.Droplets
+  const lp = useLongPress(() => onLongPress(h))
+  return (
+    <div className="habit-card" {...lp.handlers}
+      onClick={(e) => { if (!lp.suppressClick(e)) onOpen(h) }} role="button"
+      style={{ opacity: h.paused ? 0.55 : dn ? 0.72 : 1 }}>
+      <div className="habit-icon" style={{ background: h.color + '20' }}><Icon size={22} color={h.color} /></div>
+      <div style={{ flex: 1, minWidth: 0 }}>
+        <div className="t-habit" style={{ textDecoration: dn ? 'line-through' : 'none' }}>{h.name}</div>
+        <div className="t-caption">{h.paused ? '⏸ Paused · ' : ''}{h.repeat} · 🔥 {currentStreak(h, log)}</div>
+      </div>
+      {h.paused ? (
+        <span className="pri-pill" style={{ background: 'var(--lavender)', color: 'var(--text-2)' }}>Paused</span>
+      ) : (
+        <button className={`check-btn ${dn ? 'done' : ''}`} onClick={(e) => { e.stopPropagation(); haptic(); onToggle(h) }}
+          style={dn ? { background: h.color, borderColor: h.color } : {}}>
+          {dn ? <Check size={18} color="#fff" strokeWidth={3} /> : <Check size={16} color="var(--placeholder)" />}
+        </button>
+      )}
     </div>
   )
 }

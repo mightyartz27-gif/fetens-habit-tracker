@@ -1,15 +1,20 @@
-import { useState, useEffect, useCallback } from 'react'
+import { useState, useEffect, useCallback, useRef } from 'react'
 import {
   Home as House, CalendarDays, BarChart3 as ChartColumn, Plus, Check,
-  Cloud, CloudOff, RefreshCw, ChevronLeft, ChevronRight,
-  LayoutGrid,
+  Cloud, CloudOff, RefreshCw, LayoutGrid,
 } from 'lucide-react'
 import {
-  ICONS, todayKey, scheduledOn, currentStreak, longestStreak, isDone,
-  progressValue, haptic, fireConfetti, mondayDow, WEEK_LABELS, WEEK_LABELS_FULL, daysUntil,
-  todoOnDate,
+  ICONS, todayKey, parseKey, byStart, scheduledOn, longestStreak, isDone,
+  progressValue, haptic, fireConfetti, daysUntil, prettyDate, todoOnDate, uid,
 } from './helpers'
-import { loadLocal, saveLocal, syncEnabled, pushToCloud, pullFromCloud, deleteFromCloud } from './store'
+import {
+  loadLocal, saveLocal, syncEnabled, pushToCloud, pullFromCloud, mergeCloud,
+  markDeleted, unmarkDeleted, logRowId,
+} from './store'
+import { useToday } from './useToday'
+import CalendarPage from './calendar'
+import Reports from './reports'
+import { CyclePage, CycleReminder, LogPeriod } from './cycle'
 import CreateHabit from './CreateHabit'
 import HabitDetail from './HabitDetail'
 import {
@@ -17,7 +22,7 @@ import {
   CreateWish, CreatePlannerEvent, CreateChooser, ConfirmDialog, useLongPress, WishRow,
 } from './features'
 import {
-  PlannerTimeline, CountdownsPage, GoalsPage, WishlistPage, EmptyCard, HabitsPage, TodosPage,
+  CountdownsPage, GoalsPage, WishlistPage, EmptyCard, HabitsPage, TodosPage,
 } from './pages'
 
 const USER = 'Feten'
@@ -99,33 +104,48 @@ function HabitCard({ habit, log, onComplete, onUndo, onIncrement, onOpen, onLong
 export default function App() {
   const [tab, setTab] = useState('home')
   const [moreSection, setMoreSection] = useState('countdowns')
-  const [data, setData] = useState({
-    habits: [], log: {}, entries: {}, todos: [], countdowns: [], goals: [], wishlist: [], planner: [],
-  })
-  const { habits, log, entries, todos, countdowns, goals, wishlist, planner } = data
+  const today = useToday()
+
+  // Load straight into the initial state. (Loading in an effect meant the first
+  // save wrote an empty app over the phone's data for a moment at every launch.)
+  const [{ meta, settings, ...stored }] = useState(loadLocal)
+  const [data, setData] = useState(stored)
+  const { habits, log, entries, todos, countdowns, goals, wishlist, planner, cycle } = data
 
   const [chooser, setChooser] = useState(false)
   const [creating, setCreating] = useState(null)
   const [editing, setEditing] = useState(null)
   const [detailHabit, setDetailHabit] = useState(null)
   const [confirm, setConfirm] = useState(null)
-  const [plannerDate, setPlannerDate] = useState(new Date())
+  const [toast, setToast] = useState(null)
+
+  // The day selected in the calendar. Jumps to the new day when the date changes.
+  const [calDate, setCalDate] = useState(() => parseKey(today))
+  useEffect(() => { setCalDate(parseKey(today)) }, [today])
 
   const [online, setOnline] = useState(navigator.onLine)
   const [syncing, setSyncing] = useState(false)
-  const [lastSync, setLastSync] = useState(null)
+  const [syncFailed, setSyncFailed] = useState(false)
+  const [lastSync, setLastSync] = useState(meta?.lastSync || null)
 
   useEffect(() => {
-    const local = loadLocal()
-    setData({
-      habits: local.habits, log: local.log, entries: local.entries,
-      todos: local.todos, countdowns: local.countdowns, goals: local.goals,
-      wishlist: local.wishlist, planner: local.planner,
-    })
-    setLastSync(local.meta?.lastSync || null)
-  }, [])
+    if (!toast) return
+    const t = setTimeout(() => setToast(null), 3200)
+    return () => clearTimeout(t)
+  }, [toast])
 
-  useEffect(() => { saveLocal(data) }, [data])
+  /* ---------- the one way data changes ----------
+     `latest` always holds the newest data, so quick taps and a sync running in
+     the background can't overwrite each other. Every change is written to the
+     phone immediately; returns false if the phone couldn't store it. */
+  const latest = useRef(data)
+  const update = useCallback((fn) => {
+    const next = { ...latest.current, ...fn(latest.current) }
+    const ok = saveLocal(next)
+    latest.current = next
+    setData(next)
+    return ok
+  }, [])
 
   useEffect(() => {
     const on = () => setOnline(true), off = () => setOnline(false)
@@ -133,117 +153,143 @@ export default function App() {
     return () => { window.removeEventListener('online', on); window.removeEventListener('offline', off) }
   }, [])
 
-  const doSync = useCallback(async () => {
-    if (!syncEnabled || !online) return
+  /* ---------- cloud sync ---------- */
+  const uploaded = useRef(null) // data as of the last successful upload
+  const busy = useRef(false)
+  const again = useRef(false) // something changed while a sync was running
+  const doSync = useCallback(async ({ pull = true } = {}) => {
+    if (!syncEnabled || !navigator.onLine) return
+    if (busy.current) { again.current = true; return }
+    busy.current = true
     setSyncing(true)
     let userId = localStorage.getItem('callen_uid')
     if (!userId) { userId = 'user-' + Math.random().toString(36).slice(2); localStorage.setItem('callen_uid', userId) }
-    const cloud = await pullFromCloud(userId)
 
-    const mergeList = (localArr, cloudArr) => {
-      // Local wins on id conflicts, so freshly-created local items are never
-      // clobbered by an older cloud copy.
-      const byId = Object.fromEntries((cloudArr || []).map(x => [x.id, x]))
-      ;(localArr || []).forEach(x => { byId[x.id] = x })
-      return Object.values(byId)
+    let ok = true
+    if (pull) {
+      const cloud = await pullFromCloud(userId)
+      if (cloud) update(cur => mergeCloud(cur, cloud))
+      else ok = false
     }
-    const mergeMap = (localMap, cloudMap) => {
-      const out = { ...(cloudMap || {}) }
-      Object.entries(localMap || {}).forEach(([k, v]) => { out[k] = { ...(out[k] || {}), ...v } })
-      return out
-    }
+    const sending = latest.current
+    const res = await pushToCloud(userId, sending, uploaded.current)
+    if (res.ok) uploaded.current = sending
+    else { ok = false; console.warn('Sync:', res.reason) }
 
-    // Build the merged result from the LATEST state (functional update),
-    // not from a stale closure. This prevents a sync that started before a
-    // create/edit from overwriting the new item.
-    let pushPayload = null
-    setData(cur => {
-      if (!cloud) { pushPayload = cur; return cur }
-      const merged = {
-        habits: mergeList(cur.habits, cloud.habits),
-        log: mergeMap(cur.log, cloud.log),
-        entries: mergeMap(cur.entries, cloud.entries),
-        todos: mergeList(cur.todos, cloud.todos),
-        countdowns: mergeList(cur.countdowns, cloud.countdowns),
-        goals: mergeList(cur.goals, cloud.goals),
-        wishlist: mergeList(cur.wishlist, cloud.wishlist),
-        planner: mergeList(cur.planner, cloud.planner),
-      }
-      pushPayload = merged
-      return merged
-    })
-    await new Promise(r => setTimeout(r, 0))
-    if (pushPayload) await pushToCloud(userId, pushPayload)
-    const nowIso = new Date().toISOString()
-    setLastSync(nowIso); saveLocal({ meta: { lastSync: nowIso } })
+    if (ok) {
+      const nowIso = new Date().toISOString()
+      setLastSync(nowIso); saveLocal({ meta: { lastSync: nowIso } })
+    }
+    setSyncFailed(!ok)
     setSyncing(false)
-  }, [online]) // eslint-disable-line
+    busy.current = false
+    const rerun = again.current && ok // on failure wait for the next change, relaunch or tap
+    again.current = false
+    if (rerun) doSync({ pull: false })
+  }, [update]) // eslint-disable-line
 
-  useEffect(() => { if (online && syncEnabled) doSync() }, [online]) // eslint-disable-line
+  useEffect(() => { if (online) doSync() }, [online, doSync])
 
-  /* ---------- mutations ---------- */
-  const patch = (p) => setData(d => ({ ...d, ...p }))
+  // Back up shortly after each change, and when the app comes back to the front,
+  // instead of only at the next launch.
+  useEffect(() => {
+    if (!syncEnabled) return
+    const pushNew = () => { if (uploaded.current !== latest.current) doSync({ pull: false }) }
+    const onShow = () => { if (document.visibilityState === 'visible') pushNew() }
+    const t = setTimeout(pushNew, 2500)
+    document.addEventListener('visibilitychange', onShow)
+    return () => { clearTimeout(t); document.removeEventListener('visibilitychange', onShow) }
+  }, [data, doSync])
+
+  /* ---------- habit history ---------- */
   const doneValue = (habit) => habit.goalType === 'Simple Check' ? 'done' : (habit.goalTarget || 1)
-
-  const completeHabit = (habit) => patch({ log: { ...log, [habit.id]: { ...(log[habit.id] || {}), [todayKey()]: doneValue(habit) } } })
-  const undoHabit = (habit, dateK = todayKey()) => {
-    const days = { ...(log[habit.id] || {}) }; delete days[dateK]
-    patch({ log: { ...log, [habit.id]: days } })
-  }
-  const toggleDoneOn = (habit, dateK) => {
-    const days = { ...(log[habit.id] || {}) }
-    if (isDone(habit, { [habit.id]: days }, dateK)) delete days[dateK]
-    else days[dateK] = doneValue(habit)
-    patch({ log: { ...log, [habit.id]: days } })
-  }
-  const incrementHabit = (habit) => {
-    const cur = progressValue(habit, log)
-    patch({ log: { ...log, [habit.id]: { ...(log[habit.id] || {}), [todayKey()]: cur + 1 } } })
-  }
+  const setDay = (habit, dateK, fn) => update(d => {
+    const days = { ...(d.log[habit.id] || {}) }
+    const v = fn(isDone(habit, d.log, dateK), progressValue(habit, d.log, dateK))
+    if (v === null) { delete days[dateK]; markDeleted('habit_log', logRowId(habit.id, dateK)) }
+    else { days[dateK] = v; unmarkDeleted('habit_log', logRowId(habit.id, dateK)) }
+    return { log: { ...d.log, [habit.id]: days } }
+  })
+  const completeHabit = (habit) => setDay(habit, todayKey(), () => doneValue(habit))
+  const undoHabit = (habit) => setDay(habit, todayKey(), () => null)
+  const toggleDoneOn = (habit, dateK) => setDay(habit, dateK, (done) => done ? null : doneValue(habit))
+  const incrementHabit = (habit) => setDay(habit, todayKey(), (_, n) => n + 1)
   const saveEntry = (habit, dateK, entry) =>
-    patch({ entries: { ...entries, [habit.id]: { ...(entries[habit.id] || {}), [dateK]: entry } } })
+    update(d => ({ entries: { ...d.entries, [habit.id]: { ...(d.entries[habit.id] || {}), [dateK]: entry } } }))
+
+  /* ---------- items ---------- */
+  const closeForm = () => { setCreating(null); setEditing(null) }
+  const upsert = (key, item) => update(d => ({
+    [key]: d[key].some(x => x.id === item.id) ? d[key].map(x => x.id === item.id ? item : x) : [...d[key], item],
+  }))
+  const saveInto = (key) => (item) => { upsert(key, item); closeForm() }
 
   const saveHabit = (habit) => {
-    const exists = habits.some(h => h.id === habit.id)
-    patch({ habits: exists ? habits.map(h => h.id === habit.id ? habit : h) : [...habits, habit] })
-    setCreating(null); setEditing(null)
+    const before = habits.find(h => h.id === habit.id)
+    if (before && (before.goalType !== habit.goalType || before.goalTarget !== habit.goalTarget)) {
+      // The goal changed: lock in the days already completed under the old goal,
+      // otherwise they would turn empty in the statistics.
+      update(d => ({ log: { ...d.log, [habit.id]: Object.fromEntries(Object.entries(d.log[habit.id] || {})
+        .map(([k, v]) => [k, isDone(before, d.log, k) ? 'done' : v])) } }))
+    }
+    upsert('habits', habit)
+    closeForm()
     if (detailHabit) setDetailHabit(habit)
   }
 
-  const saveInto = (key) => (item) => {
-    const arr = data[key]
-    const exists = arr.some(x => x.id === item.id)
-    patch({ [key]: exists ? arr.map(x => x.id === item.id ? item : x) : [...arr, item] })
-    setCreating(null); setEditing(null)
+  const saveEvent = (event) => {
+    if (!upsert('planner', event)) return false
+    closeForm()
+    setCalDate(parseKey(event.date)) // show the day the event is on
+    setTab('calendar')
+    setToast(`${editing ? 'Event updated' : 'Event added'} · ${prettyDate(event.date)}, ${event.start}`)
+    setTimeout(() => document.getElementById('day-view')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' }), 80)
+    return true
   }
+
+  const savePeriod = (period) => {
+    const ok = update(d => ({ cycle: { ...d.cycle, periods: [...d.cycle.periods.filter(p => p.id !== period.id), period] } }))
+    if (ok) { closeForm(); setToast(`First day recorded · ${prettyDate(period.start)}`) }
+    return ok
+  }
+  const logPeriodToday = () => {
+    const t = todayKey()
+    // If a period was recorded only days ago this is probably a correction: ask first.
+    const recent = cycle.periods.some(p => Math.abs(daysUntil(p.start)) < 15)
+    if (recent) { setEditing(null); setCreating('period') }
+    else savePeriod({ id: uid(), start: t, createdAt: new Date().toISOString() })
+  }
+
   const toggleField = (key, field) => (item) =>
-    patch({ [key]: data[key].map(x => x.id === item.id ? { ...x, [field]: !x[field] } : x) })
+    update(d => ({ [key]: d[key].map(x => x.id === item.id ? { ...x, [field]: !x[field] } : x) }))
 
   const askDelete = (kind, item) => setConfirm({ kind, item })
   const doDelete = () => {
     if (!confirm) return
     const { kind, item } = confirm
-    const map = { habit: 'habits', todo: 'todos', countdown: 'countdowns', goal: 'goals', wish: 'wishlist', event: 'planner' }
-    const key = map[kind]
-    patch({ [key]: data[key].filter(x => x.id !== item.id) })
-    if (syncEnabled) deleteFromCloud(key, item.id)
+    if (kind === 'period') {
+      update(d => ({ cycle: { ...d.cycle, periods: d.cycle.periods.filter(p => p.id !== item.id) } }))
+    } else {
+      const key = { habit: 'habits', todo: 'todos', countdown: 'countdowns', goal: 'goals', wish: 'wishlist', event: 'planner' }[kind]
+      markDeleted(key, item.id)
+      update(d => ({ [key]: d[key].filter(x => x.id !== item.id) }))
+    }
     setConfirm(null); setDetailHabit(null)
   }
 
   const pauseHabit = (habit) => {
     const updated = { ...habit, paused: !habit.paused }
-    patch({ habits: habits.map(h => h.id === habit.id ? updated : h) })
+    upsert('habits', updated)
     if (detailHabit) setDetailHabit(updated)
   }
 
   /* ---------- derived: today ---------- */
   const now = new Date()
-  const tKey = todayKey()
   const todayHabits = habits.filter(h => !h.archived && scheduledOn(h, now))
   const habitsDone = todayHabits.filter(h => !h.paused && isDone(h, log)).length
   const todayHabitsCount = todayHabits.filter(h => !h.paused).length
   const todayTodos = todos.filter(t => !t.due || todoOnDate(t, now) || (!t.done && daysUntil(t.due) < 0))
-  const todayEvents = planner.filter(e => e.date === tKey).sort((a, b) => a.start.localeCompare(b.start))
+  const todayEvents = planner.filter(e => e.date === today).sort(byStart)
   const upcomingCountdowns = [...countdowns].sort((a, b) => {
     const da = daysUntil(a.date), db = daysUntil(b.date)
     // upcoming (>=0) first by soonest, then past events after
@@ -268,7 +314,7 @@ export default function App() {
           onPause={pauseHabit}
           onDelete={(h) => askDelete('habit', h)}
           onToggleDone={toggleDoneOn} onSaveEntry={saveEntry} />
-        {creating === 'habit' && <CreateHabit onClose={() => { setCreating(null); setEditing(null) }} onSave={saveHabit} editing={editing} />}
+        {creating === 'habit' && <CreateHabit onClose={closeForm} onSave={saveHabit} editing={editing} />}
         {confirm && <ConfirmDialog title={`Are you sure you want to delete this ${confirm.kind}?`}
           message="This can't be undone." confirmLabel="Delete"
           onCancel={() => setConfirm(null)} onConfirm={doDelete} />}
@@ -284,7 +330,8 @@ export default function App() {
           todayHabits={todayHabits} habitsDone={habitsDone} todayHabitsCount={todayHabitsCount} log={log}
           todayTodos={todayTodos} todayEvents={todayEvents}
           countdowns={upcomingCountdowns} goals={activeGoals} wishlist={wishlistPreview}
-          online={online} syncing={syncing} lastSync={lastSync} onSync={doSync}
+          cycleCard={<CycleReminder cycle={cycle} today={today} onOpen={() => goToMore('cycle')} onLogToday={logPeriodToday} />}
+          online={online} syncing={syncing} syncFailed={syncFailed} onSync={() => doSync()}
           onCompleteHabit={completeHabit} onUndoHabit={undoHabit} onIncHabit={incrementHabit}
           onOpenHabit={setDetailHabit} onLongHabit={(h) => askDelete('habit', h)}
           onToggleTodo={toggleField('todos', 'done')} onLongTodo={(t) => askDelete('todo', t)}
@@ -295,18 +342,23 @@ export default function App() {
         />
       )}
       {tab === 'calendar' && (
-        <CalendarPage habits={habits} log={log} planner={planner} todos={todos} goals={goals}
-          plannerDate={plannerDate} setPlannerDate={setPlannerDate}
+        <CalendarPage habits={habits} log={log} planner={planner} todos={todos} goals={goals} cycle={cycle}
+          today={today} date={calDate} setDate={setCalDate}
           onAddEvent={() => { setEditing(null); setCreating('event') }}
           onEditEvent={(e) => { setEditing(e); setCreating('event') }}
           onLongEvent={(e) => askDelete('event', e)}
           onToggleHabitOn={toggleDoneOn}
           onToggleTodo={toggleField('todos', 'done')}
-          onOpenHabit={setDetailHabit} />
+          onOpenHabit={setDetailHabit}
+          onOpenCycle={() => goToMore('cycle')} />
       )}
-      {tab === 'insights' && <Insights habits={habits} log={log} />}
+      {tab === 'insights' && <Reports habits={habits} log={log} today={today} />}
       {tab === 'more' && (
         <MorePage
+          cyclePage={<CyclePage cycle={cycle} today={today} onLogToday={logPeriodToday}
+            onLogDate={() => { setEditing(null); setCreating('period') }}
+            onEdit={(p) => { setEditing(p); setCreating('period') }} onLongPress={(p) => askDelete('period', p)}
+            onSettings={(p) => update(d => ({ cycle: { ...d.cycle, ...p } }))} />}
           habits={habits} log={log} todos={todos}
           countdowns={countdowns} goals={goals} wishlist={wishlist}
           section={moreSection} setSection={setMoreSection}
@@ -327,7 +379,7 @@ export default function App() {
           onOpenProfile={() => setTab('profile')}
         />
       )}
-      {tab === 'profile' && <Profile user={USER} habits={habits} log={log} todos={todos} goals={goals} online={online} lastSync={lastSync} />}
+      {tab === 'profile' && <Profile user={USER} data={data} online={online} syncFailed={syncFailed} lastSync={lastSync} />}
 
       <button className="fab" onClick={() => { setChooser(true); haptic() }} aria-label="Create"><Plus size={28} color="#fff" strokeWidth={2.5} /></button>
 
@@ -340,17 +392,21 @@ export default function App() {
       </nav>
 
       {chooser && <CreateChooser onClose={() => setChooser(false)} onPick={pick} />}
-      {creating === 'habit' && <CreateHabit onClose={() => { setCreating(null); setEditing(null) }} onSave={saveHabit} editing={editing} />}
-      {creating === 'todo' && <CreateTodo onClose={() => { setCreating(null); setEditing(null) }} onSave={saveInto('todos')} editing={editing} />}
-      {creating === 'countdown' && <CreateCountdown onClose={() => { setCreating(null); setEditing(null) }} onSave={saveInto('countdowns')} editing={editing} />}
-      {creating === 'goal' && <CreateGoal onClose={() => { setCreating(null); setEditing(null) }} onSave={saveInto('goals')} editing={editing} />}
-      {creating === 'wish' && <CreateWish onClose={() => { setCreating(null); setEditing(null) }} onSave={saveInto('wishlist')} editing={editing} />}
-      {creating === 'event' && <CreatePlannerEvent onClose={() => { setCreating(null); setEditing(null) }} onSave={saveInto('planner')} editing={editing} defaultDate={todayKey(plannerDate)} onDelete={(e) => { setCreating(null); askDelete('event', e) }} />}
+      {creating === 'habit' && <CreateHabit onClose={closeForm} onSave={saveHabit} editing={editing} />}
+      {creating === 'todo' && <CreateTodo onClose={closeForm} onSave={saveInto('todos')} editing={editing} />}
+      {creating === 'countdown' && <CreateCountdown onClose={closeForm} onSave={saveInto('countdowns')} editing={editing} />}
+      {creating === 'goal' && <CreateGoal onClose={closeForm} onSave={saveInto('goals')} editing={editing} />}
+      {creating === 'wish' && <CreateWish onClose={closeForm} onSave={saveInto('wishlist')} editing={editing} />}
+      {creating === 'event' && <CreatePlannerEvent onClose={closeForm} onSave={saveEvent} editing={editing}
+        defaultDate={tab === 'calendar' ? todayKey(calDate) : today} onDelete={(e) => { closeForm(); askDelete('event', e) }} />}
+      {creating === 'period' && <LogPeriod cycle={cycle} today={today} editing={editing} onClose={closeForm} onSave={savePeriod}
+        defaultDate={tab === 'calendar' ? todayKey(calDate) : today} onDelete={(p) => { closeForm(); askDelete('period', p) }} />}
 
       {confirm && <ConfirmDialog
-        title={`Are you sure you want to delete this ${confirm.kind === 'wish' ? 'item' : confirm.kind}?`}
+        title={`Are you sure you want to delete this ${confirm.kind === 'wish' ? 'item' : confirm.kind === 'period' ? 'period date' : confirm.kind}?`}
         message="This can't be undone." confirmLabel="Delete"
         onCancel={() => setConfirm(null)} onConfirm={doDelete} />}
+      {toast && <div className="toast" role="status">{toast}</div>}
     </div>
   )
 }
@@ -367,7 +423,7 @@ function Tab({ id, label, icon: I, tab, setTab }) {
 /* ============================================================ HOME ============================================================ */
 function HomeDashboard({
   user, now, todayHabits, habitsDone, todayHabitsCount, log, todayTodos, todayEvents, countdowns, goals, wishlist,
-  online, syncing, lastSync, onSync,
+  cycleCard, online, syncing, syncFailed, onSync,
   onCompleteHabit, onUndoHabit, onIncHabit, onOpenHabit, onLongHabit,
   onToggleTodo, onLongTodo, onEditTodo, onToggleWish, onLongWish, onEditWish, goTo, goToMore,
 }) {
@@ -387,7 +443,7 @@ function HomeDashboard({
           <div className="t-caption">{greeting},</div>
           <h1 className="t-app">{user} 🌸</h1>
         </div>
-        <SyncStatus online={online} syncing={syncing} lastSync={lastSync} onSync={onSync} />
+        <SyncStatus online={online} syncing={syncing} failed={syncFailed} onSync={onSync} />
       </div>
       <p className="t-help" style={{ marginBottom: 20 }}>{todayStr}</p>
 
@@ -403,6 +459,8 @@ function HomeDashboard({
         </div>
       </div>
 
+      {cycleCard}
+
       {countdowns.length > 0 && (
         <>
           <SectionHead title="Countdowns" onMore={() => goToMore('countdowns')} />
@@ -412,8 +470,8 @@ function HomeDashboard({
               return (
                 <div key={cd.id} className="card" style={{ padding: 14, minWidth: 118, flexShrink: 0 }}>
                   <div style={{ fontSize: 26, marginBottom: 6 }}>{cd.icon}</div>
-                  <div className="cd-num" style={{ color: 'var(--purple)' }}>{d === 0 ? 'Today' : d}</div>
-                  <div className="t-caption">{d === 0 ? '🎉' : 'days left'}</div>
+                  <div className="cd-num" style={{ color: 'var(--purple)' }}>{d === 0 ? 'Today' : Math.abs(d)}</div>
+                  <div className="t-caption">{d === 0 ? '🎉' : d > 0 ? 'days left' : 'days ago'}</div>
                   <div className="t-label" style={{ marginTop: 4 }}>{cd.title}</div>
                 </div>
               )
@@ -487,212 +545,20 @@ function SectionHead({ title, onMore }) {
   )
 }
 
-function SyncStatus({ online, syncing, onSync }) {
+function SyncStatus({ online, syncing, failed, onSync }) {
   if (!syncEnabled) return <div className="sync-pill" style={{ background: 'var(--lavender)', color: 'var(--text-2)' }}><CloudOff size={13} /> Local</div>
+  const ok = online && !failed
   return (
     <button className="sync-pill" onClick={onSync}
-      style={{ background: online ? 'var(--purple-light)' : 'var(--lavender)', color: online ? 'var(--purple)' : 'var(--text-2)' }}>
-      {syncing ? <RefreshCw size={13} className="spin" /> : online ? <Cloud size={13} /> : <CloudOff size={13} />}
-      {syncing ? 'Syncing' : online ? 'Synced' : 'Offline'}
+      style={{ background: ok ? 'var(--purple-light)' : 'var(--lavender)', color: ok ? 'var(--purple)' : 'var(--text-2)' }}>
+      {syncing ? <RefreshCw size={13} className="spin" /> : ok ? <Cloud size={13} /> : <CloudOff size={13} />}
+      {syncing ? 'Syncing' : !online ? 'Offline' : failed ? 'Not backed up' : 'Synced'}
     </button>
   )
 }
 
-/* ============================================================ CALENDAR ============================================================ */
-function CalendarPage({ habits, log, planner, todos, goals, plannerDate, setPlannerDate, onAddEvent, onEditEvent, onLongEvent, onToggleHabitOn, onToggleTodo, onOpenHabit }) {
-  const [view, setView] = useState('month')
-  const [month, setMonth] = useState(new Date())
-  const [selected, setSelected] = useState(new Date()) // selected day for the daily view
-  const active = habits.filter(h => !h.archived)
-
-  const year = month.getFullYear(), m = month.getMonth()
-  const firstDow = mondayDow(new Date(year, m, 1))
-  const daysInMonth = new Date(year, m + 1, 0).getDate()
-  const monthName = month.toLocaleString('default', { month: 'long', year: 'numeric' })
-
-  const dayStatus = (day) => {
-    const d = new Date(year, m, day)
-    if (d > new Date()) return 'future'
-    const sched = active.filter(h => !h.paused && scheduledOn(h, d))
-    if (!sched.length) return 'empty'
-    const done = sched.filter(h => isDone(h, log, todayKey(d))).length
-    if (done === sched.length) return 'done'
-    if (done > 0) return 'partial'
-    return 'missed'
-  }
-
-  let sched = 0, done = 0
-  for (let day = 1; day <= daysInMonth; day++) {
-    const d = new Date(year, m, day)
-    if (d > new Date()) continue
-    active.forEach(h => { if (!h.paused && scheduledOn(h, d)) { sched++; if (isDone(h, log, todayKey(d))) done++ } })
-  }
-  const pct = sched ? Math.round((done / sched) * 100) : 0
-
-  return (
-    <div className="fade-in">
-      <h1 className="t-screen" style={{ marginBottom: 16 }}>Calendar</h1>
-
-      <div className="seg" style={{ marginBottom: 20 }}>
-        <button className={view === 'month' ? 'active' : ''} onClick={() => { setView('month'); haptic() }}>Month</button>
-        <button className={view === 'day' ? 'active' : ''} onClick={() => { setView('day'); haptic() }}>Day Planner</button>
-      </div>
-
-      {view === 'month' ? (
-        <>
-          <div className="row" style={{ gap: 12, marginBottom: 16 }}>
-            <div className="card" style={{ flex: 1, padding: 16, textAlign: 'center' }}>
-              <div className="stat-num">{pct}%</div><div className="t-caption">This month</div>
-            </div>
-            <div className="card" style={{ flex: 1, padding: 16, textAlign: 'center' }}>
-              <div className="stat-num">{active.reduce((mx, h) => Math.max(mx, currentStreak(h, log)), 0)}</div>
-              <div className="t-caption">Best streak now</div>
-            </div>
-          </div>
-
-          <div className="card" style={{ padding: 20 }}>
-            <div className="row between" style={{ marginBottom: 16 }}>
-              <button onClick={() => setMonth(new Date(year, m - 1, 1))} style={{ padding: 6 }}><ChevronLeft size={20} color="var(--text-2)" /></button>
-              <span className="t-section">{monthName}</span>
-              <button onClick={() => setMonth(new Date(year, m + 1, 1))} style={{ padding: 6 }}><ChevronRight size={20} color="var(--text-2)" /></button>
-            </div>
-            <div className="cal-grid" style={{ marginBottom: 8 }}>
-              {WEEK_LABELS.map((d, i) => <div key={i} className="t-caption" style={{ textAlign: 'center' }}>{d}</div>)}
-            </div>
-            <div className="cal-grid">
-              {Array.from({ length: firstDow }).map((_, i) => <div key={'e' + i} />)}
-              {Array.from({ length: daysInMonth }).map((_, i) => {
-                const day = i + 1
-                const st = dayStatus(day)
-                const colors = { done: 'var(--success)', partial: 'var(--warning)', missed: 'var(--border)', empty: 'transparent', future: 'transparent' }
-                const cellDate = new Date(year, m, day)
-                const isToday = todayKey(cellDate) === todayKey()
-                const isSelected = todayKey(cellDate) === todayKey(selected)
-                return (
-                  <div key={day} className="cal-day" role="button"
-                    onClick={() => { setSelected(cellDate); haptic() }}
-                    style={{
-                      background: isSelected ? 'var(--purple)' : isToday ? 'var(--purple-light)' : 'transparent',
-                      color: isSelected ? '#fff' : st === 'future' ? 'var(--placeholder)' : 'var(--text)',
-                      cursor: 'pointer',
-                    }}>
-                    {day}
-                    {st !== 'empty' && st !== 'future' && <span className="cal-dot" style={{ background: isSelected ? '#fff' : colors[st] }} />}
-                  </div>
-                )
-              })}
-            </div>
-          </div>
-
-          {/* Daily activities for the selected day — stays on Calendar */}
-          <DailyView date={selected} habits={active} log={log} todos={todos} goals={goals} planner={planner}
-            onToggleHabitOn={onToggleHabitOn} onToggleTodo={onToggleTodo} onOpenHabit={onOpenHabit}
-            onEditEvent={onEditEvent} onOpenPlanner={() => { setPlannerDate(selected); setView('day') }} />
-        </>
-      ) : (
-        <PlannerTimeline planner={planner} date={plannerDate} setDate={setPlannerDate}
-          onAdd={onAddEvent} onEditEvent={onEditEvent} onLongEvent={onLongEvent} />
-      )}
-    </div>
-  )
-}
-
-function DailyView({ date, habits, log, todos, goals, planner, onToggleHabitOn, onToggleTodo, onOpenHabit, onEditEvent, onOpenPlanner }) {
-  const dKey = todayKey(date)
-  const label = date.toLocaleDateString('default', { weekday: 'long', month: 'long', day: 'numeric' })
-  const dayHabits = habits.filter(h => !h.paused && scheduledOn(h, date))
-  const dayTodos = (todos || []).filter(t => t.due === dKey)
-  const dayGoals = (goals || []).filter(g => g.target === dKey)
-  const dayEvents = (planner || []).filter(e => e.date === dKey).sort((a, b) => a.start.localeCompare(b.start))
-  const nothing = !dayHabits.length && !dayTodos.length && !dayGoals.length && !dayEvents.length
-
-  return (
-    <div style={{ marginTop: 20 }}>
-      <div className="section-head">
-        <span className="t-section">{label}</span>
-        <button onClick={onOpenPlanner} className="t-label" style={{ color: 'var(--purple)' }}>Plan day</button>
-      </div>
-
-      {nothing && (
-        <div className="card" style={{ padding: 28, textAlign: 'center' }}>
-          <p className="t-help">Nothing tracked for this day.</p>
-        </div>
-      )}
-
-      {dayEvents.length > 0 && (
-        <div className="card" style={{ padding: 12, marginBottom: 12 }}>
-          <div className="t-label" style={{ marginBottom: 8 }}>Schedule</div>
-          {dayEvents.map(e => (
-            <div key={e.id} className="row" style={{ gap: 12, padding: '8px 4px' }} onClick={() => onEditEvent(e)} role="button">
-              <span className="t-label" style={{ color: 'var(--text-2)', minWidth: 44 }}>{e.start}</span>
-              <span style={{ width: 10, height: 10, borderRadius: 999, background: e.color }} />
-              <span className="t-card" style={{ flex: 1 }}>{e.title}</span>
-            </div>
-          ))}
-        </div>
-      )}
-
-      {dayHabits.length > 0 && (
-        <>
-          <div className="t-label" style={{ margin: '8px 4px' }}>Habits</div>
-          {dayHabits.map(h => {
-            const dn = isDone(h, log, dKey)
-            const Icon = ICONS[h.icon] || ICONS.Droplets
-            return (
-              <div key={h.id} className="habit-card" style={{ opacity: dn ? 0.72 : 1 }} onClick={() => onOpenHabit(h)} role="button">
-                <div className="habit-icon" style={{ background: h.color + '20' }}><Icon size={22} color={h.color} /></div>
-                <div style={{ flex: 1, minWidth: 0 }}>
-                  <div className="t-habit" style={{ textDecoration: dn ? 'line-through' : 'none' }}>{h.name}</div>
-                  <div className="t-caption">{h.repeat}</div>
-                </div>
-                <button className={`check-btn ${dn ? 'done' : ''}`} onClick={(e) => { e.stopPropagation(); haptic(); onToggleHabitOn(h, dKey) }}
-                  style={dn ? { background: h.color, borderColor: h.color } : {}}>
-                  {dn ? <Check size={18} color="#fff" strokeWidth={3} /> : <Check size={16} color="var(--placeholder)" />}
-                </button>
-              </div>
-            )
-          })}
-        </>
-      )}
-
-      {dayTodos.length > 0 && (
-        <>
-          <div className="t-label" style={{ margin: '12px 4px 8px' }}>To-dos</div>
-          {dayTodos.map(t => (
-            <div key={t.id} className="habit-card" style={{ opacity: t.done ? 0.6 : 1 }}>
-              <button className={`check-btn ${t.done ? 'done' : ''}`} onClick={() => { haptic(); onToggleTodo(t) }}
-                style={t.done ? { background: 'var(--purple)', borderColor: 'var(--purple)' } : {}}>
-                {t.done ? <Check size={18} color="#fff" strokeWidth={3} /> : null}
-              </button>
-              <div style={{ flex: 1, minWidth: 0 }}>
-                <div className="t-habit" style={{ textDecoration: t.done ? 'line-through' : 'none' }}>{t.title}</div>
-                {t.time ? <div className="t-caption">{t.time}</div> : null}
-              </div>
-            </div>
-          ))}
-        </>
-      )}
-
-      {dayGoals.length > 0 && (
-        <>
-          <div className="t-label" style={{ margin: '12px 4px 8px' }}>Goals due</div>
-          {dayGoals.map(g => (
-            <div key={g.id} className="card" style={{ padding: 14, marginBottom: 10, opacity: g.done ? 0.65 : 1 }}>
-              <div className="row between" style={{ marginBottom: 8 }}>
-                <span className="t-card" style={{ fontWeight: 600 }}>{g.done ? '✓ ' : ''}{g.title}</span>
-                <span className="t-label">{g.done ? 'Done' : (g.progress || 0) + '%'}</span>
-              </div>
-              <div className="pbar"><i style={{ width: (g.done ? 100 : g.progress || 0) + '%', background: g.done ? 'var(--success)' : 'var(--purple)' }} /></div>
-            </div>
-          ))}
-        </>
-      )}
-    </div>
-  )
-}
-
 /* ============================================================ MORE ============================================================ */
-function MorePage({ habits, log, todos, countdowns, goals, wishlist, section, setSection, onAdd,
+function MorePage({ cyclePage, habits, log, todos, countdowns, goals, wishlist, section, setSection, onAdd,
   onEditGoal, onEditCountdown, onEditWish, onEditTodo, onToggleWish, onToggleTodo, onToggleHabit,
   onOpenHabit, onLongCountdown, onLongGoal, onLongWish, onLongHabit, onLongTodo, onOpenProfile }) {
   const tabs = [
@@ -701,6 +567,7 @@ function MorePage({ habits, log, todos, countdowns, goals, wishlist, section, se
     { id: 'countdowns', label: 'Countdowns' },
     { id: 'goals', label: 'Goals' },
     { id: 'wishlist', label: 'Wishlist' },
+    { id: 'cycle', label: 'Cycle' },
   ]
   return (
     <div className="fade-in">
@@ -714,6 +581,7 @@ function MorePage({ habits, log, todos, countdowns, goals, wishlist, section, se
             className={`chip ${section === t.id ? 'active' : ''}`} style={{ flexShrink: 0 }}>{t.label}</button>
         ))}
       </div>
+      {section === 'cycle' && cyclePage}
       {section === 'habits' && <HabitsPage habits={habits} log={log} onAdd={() => onAdd('habit')} onOpen={onOpenHabit} onToggle={onToggleHabit} onLongPress={onLongHabit} />}
       {section === 'todos' && <TodosPage todos={todos} onAdd={() => onAdd('todo')} onToggle={onToggleTodo} onLongPress={onLongTodo} onEdit={onEditTodo} />}
       {section === 'countdowns' && <CountdownsPage countdowns={countdowns} onAdd={() => onAdd('countdown')} onLongPress={onLongCountdown} onEdit={onEditCountdown} />}
@@ -723,163 +591,15 @@ function MorePage({ habits, log, todos, countdowns, goals, wishlist, section, se
   )
 }
 
-/* ============================================================ REPORTS ============================================================ */
-function Insights({ habits, log }) {
-  const [range, setRange] = useState('Week')
-  const active = habits.filter(h => !h.archived)
-
-  return (
-    <div className="fade-in">
-      <h1 className="t-screen" style={{ marginBottom: 16, textAlign: 'center' }}>Statistics</h1>
-
-      <div className="seg" style={{ marginBottom: 24 }}>
-        {['Week', 'Month', 'Year'].map(r => (
-          <button key={r} className={range === r ? 'active' : ''} onClick={() => { setRange(r); haptic() }}>{r}</button>
-        ))}
-      </div>
-
-      {active.length === 0 && (
-        <div className="card" style={{ padding: 36, textAlign: 'center' }}>
-          <div style={{ fontSize: 40, marginBottom: 10 }}>🌸</div>
-          <div className="t-section" style={{ marginBottom: 6 }}>No habits yet</div>
-          <p className="t-help">Create a habit and your history will show up here.</p>
-        </div>
-      )}
-
-      {active.map(h => (
-        <HabitReportCard key={h.id} habit={h} log={log} range={range} />
-      ))}
-    </div>
-  )
-}
-
-function habitDoneOn(habit, log, d) {
-  return isDone(habit, log, todayKey(d))
-}
-
-function HabitReportCard({ habit, log, range }) {
-  const Icon = ICONS[habit.icon] || ICONS.Droplets
-  const freqLabel = habit.repeat === 'Daily' ? 'Everyday'
-    : habit.repeat === 'Weekdays' ? 'Weekdays'
-    : habit.repeat === 'Weekends' ? 'Weekends'
-    : habit.repeat === 'Specific Days' ? `${(habit.days || []).length} days per week`
-    : habit.repeat
-
-  return (
-    <div className="card" style={{ padding: 16, marginBottom: 14 }}>
-      <div className="row between" style={{ marginBottom: 14 }}>
-        <div className="row" style={{ gap: 10, minWidth: 0 }}>
-          <div className="habit-icon" style={{ background: habit.color + '20', width: 32, height: 32, borderRadius: 10 }}>
-            <Icon size={18} color={habit.color} />
-          </div>
-          <span className="t-habit" style={{ fontSize: 15 }}>{habit.name}</span>
-        </div>
-        <span className="t-caption" style={{ flexShrink: 0 }}>{freqLabel}</span>
-      </div>
-
-      {range === 'Week' && <WeekCells habit={habit} log={log} />}
-      {range === 'Month' && <MonthCells habit={habit} log={log} />}
-      {range === 'Year' && <YearCells habit={habit} log={log} />}
-    </div>
-  )
-}
-
-/* Week: always show all 7 days Mon..Sun */
-function WeekCells({ habit, log }) {
-  const today = new Date()
-  const monIdx = mondayDow(today) // 0=Mon
-  const monday = new Date(today); monday.setDate(today.getDate() - monIdx)
-  const days = Array.from({ length: 7 }, (_, i) => { const d = new Date(monday); d.setDate(monday.getDate() + i); return d })
-
-  return (
-    <div className="rep-week">
-      {days.map((d, i) => {
-        const done = habitDoneOn(habit, log, d)
-        const future = d > today
-        return (
-          <div key={i} style={{ textAlign: 'center' }}>
-            <div className="t-caption" style={{ fontSize: 11, marginBottom: 6 }}>{WEEK_LABELS_FULL[i]}</div>
-            <div className="rep-cell rep-cell-lg" style={{
-              background: done ? habit.color : 'transparent',
-              borderColor: done ? habit.color : 'var(--border)',
-              opacity: future ? 0.4 : 1,
-            }}>
-              {done && <Check size={15} color="#fff" strokeWidth={3} />}
-            </div>
-          </div>
-        )
-      })}
-    </div>
-  )
-}
-
-/* Month: every day of the current month as small squares */
-function MonthCells({ habit, log }) {
-  const today = new Date()
-  const year = today.getFullYear(), m = today.getMonth()
-  const daysInMonth = new Date(year, m + 1, 0).getDate()
-  const cells = Array.from({ length: daysInMonth }, (_, i) => new Date(year, m, i + 1))
-
-  return (
-    <div className="rep-month">
-      {cells.map((d, i) => {
-        const done = habitDoneOn(habit, log, d)
-        const future = d > today
-        return (
-          <div key={i} className="rep-cell rep-cell-sm" title={`${i + 1}`} style={{
-            background: done ? habit.color : 'transparent',
-            borderColor: done ? habit.color : 'var(--border)',
-            opacity: future ? 0.35 : 1,
-          }} />
-        )
-      })}
-    </div>
-  )
-}
-
-/* Year: GitHub-style contribution grid, one square per day */
-function YearCells({ habit, log }) {
-  const today = new Date()
-  const year = today.getFullYear()
-  const start = new Date(year, 0, 1)
-  const end = new Date(year, 11, 31)
-  const totalDays = Math.round((end - start) / 86400000) + 1
-
-  // Build columns of 7 (weeks), Monday-first
-  const firstOffset = mondayDow(start) // leading blanks
-  const cells = []
-  for (let i = 0; i < firstOffset; i++) cells.push(null)
-  for (let i = 0; i < totalDays; i++) { const d = new Date(year, 0, 1 + i); cells.push(d) }
-
-  return (
-    <div className="rep-year-scroll">
-      <div className="rep-year">
-        {cells.map((d, i) => {
-          if (!d) return <div key={i} className="rep-cell rep-cell-xs" style={{ borderColor: 'transparent' }} />
-          const done = habitDoneOn(habit, log, d)
-          const future = d > today
-          return (
-            <div key={i} className="rep-cell rep-cell-xs" style={{
-              background: done ? habit.color : 'transparent',
-              borderColor: done ? habit.color : 'var(--border)',
-              opacity: future ? 0.3 : 1,
-            }} />
-          )
-        })}
-      </div>
-    </div>
-  )
-}
-
 /* ============================================================ PROFILE ============================================================ */
-function Profile({ user, habits, log, todos, goals, online, lastSync }) {
+function Profile({ user, data, online, syncFailed, lastSync }) {
+  const { habits, log } = data
   const active = habits.filter(h => !h.archived)
-  const totalDone = active.reduce((sum, h) => sum + Object.values(log[h.id] || {}).filter(v => v === 'done' || (typeof v === 'number' && v > 0)).length, 0)
+  const totalDone = active.reduce((sum, h) => sum + Object.keys(log[h.id] || {}).filter(k => isDone(h, log, k)).length, 0)
   const bestEver = active.reduce((mx, h) => Math.max(mx, longestStreak(h, log)), 0)
 
   const exportData = () => {
-    const payload = { habits, log, todos, goals }
-    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' })
+    const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' })
     const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'feten-backup.json'; a.click()
   }
 
@@ -896,7 +616,7 @@ function Profile({ user, habits, log, todos, goals, online, lastSync }) {
         <div className="card" style={{ flex: 1, padding: 16, textAlign: 'center' }}><div className="stat-num">{bestEver}</div><div className="t-caption">Best streak</div></div>
       </div>
       <div className="card" style={{ padding: 4, marginBottom: 16 }}>
-        <Row label="Cloud sync" value={syncEnabled ? (online ? 'On · Connected' : 'On · Offline') : 'Not set up'} />
+        <Row label="Cloud sync" value={syncEnabled ? (!online ? 'On · Offline' : syncFailed ? 'On · Not backed up' : 'On · Connected') : 'Not set up'} />
         <Row label="Last synced" value={lastSync ? new Date(lastSync).toLocaleString() : '—'} />
         <Row label="Storage" value="On this device" last />
       </div>

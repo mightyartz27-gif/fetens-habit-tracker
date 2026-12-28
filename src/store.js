@@ -28,6 +28,7 @@ const K = {
   goals: 'feten_goals_v1',
   wishlist: 'feten_wishlist_v1',
   planner: 'feten_planner_v1',
+  cycle: 'feten_cycle_v1',       // on this device only — never uploaded
   settings: 'feten_settings_v1',
   meta: 'callen_meta_v1',
 }
@@ -36,6 +37,8 @@ function readJSON(key, fallback) {
   try { return JSON.parse(localStorage.getItem(key) || JSON.stringify(fallback)) }
   catch { return fallback }
 }
+
+export const DEFAULT_CYCLE = { periods: [], cycleLength: 28, remindDays: 3 }
 
 export function loadLocal() {
   return {
@@ -47,86 +50,134 @@ export function loadLocal() {
     goals: readJSON(K.goals, []),
     wishlist: readJSON(K.wishlist, []),
     planner: readJSON(K.planner, []),
+    cycle: { ...DEFAULT_CYCLE, ...readJSON(K.cycle, {}) },
     settings: readJSON(K.settings, { theme: 'light', firstDay: 'Mon' }),
     meta: readJSON(K.meta, {}),
   }
 }
 
+// Returns false if the phone refused to store the data (storage full/blocked).
 export function saveLocal(patch) {
-  for (const [name, val] of Object.entries(patch)) {
-    if (val === undefined) continue
-    if (K[name]) localStorage.setItem(K[name], JSON.stringify(val))
+  try {
+    for (const [name, val] of Object.entries(patch)) {
+      if (val === undefined) continue
+      if (K[name]) localStorage.setItem(K[name], JSON.stringify(val))
+    }
+    return true
+  } catch { return false }
+}
+
+// ---------- Pending cloud deletions ----------
+// Deletions (and un-checked habit days) are remembered here until the cloud
+// confirms them. Without this, the next sync downloads the old row again and
+// the deleted item / un-checked day comes back.
+const DEL_KEY = 'feten_deleted_v1'
+export const logRowId = (habitId, date) => `${habitId}_${date}`
+const readDeleted = () => readJSON(DEL_KEY, {})
+const writeDeleted = (d) => { try { localStorage.setItem(DEL_KEY, JSON.stringify(d)) } catch { /* ignore */ } }
+
+export function markDeleted(table, id) {
+  if (!supabase) return
+  const d = readDeleted()
+  d[table] = [...new Set([...(d[table] || []), id])]
+  writeDeleted(d)
+}
+export function unmarkDeleted(table, ids) {
+  const d = readDeleted()
+  if (!d[table]?.length) return
+  const gone = new Set([].concat(ids))
+  d[table] = d[table].filter(x => !gone.has(x))
+  writeDeleted(d)
+}
+
+async function flushDeletes() {
+  const errors = []
+  for (const [table, ids] of Object.entries(readDeleted())) {
+    for (let i = 0; i < ids.length; i += 100) {
+      const chunk = ids.slice(i, i + 100)
+      const { error } = await supabase.from(table).delete().in('id', chunk)
+      if (error) errors.push(`${table}: ${error.message}`)
+      else unmarkDeleted(table, chunk)
+    }
   }
+  return errors
 }
 
 // ---------- Supabase sync ----------
-export async function pushToCloud(userId, data) {
+const LISTS = ['habits', 'todos', 'countdowns', 'goals', 'wishlist', 'planner']
+
+// Sends deletions first, then every row that changed since `prev` (the data
+// that was last uploaded successfully in this session).
+export async function pushToCloud(userId, data, prev = null) {
   if (!supabase || !userId) return { ok: false, reason: 'no-sync' }
-  const errors = []
-  const up = async (table, rows, conflict = 'id') => {
-    if (!rows || !rows.length) return
-    const { error } = await supabase.from(table).upsert(rows, { onConflict: conflict })
-    if (error) errors.push(`${table}: ${error.message}`)
-  }
   try {
-    await up('habits', (data.habits || []).map(h => ({ ...h, user_id: userId })))
-    await up('habit_log', Object.entries(data.log || {}).flatMap(([habitId, days]) =>
-      Object.entries(days).map(([date, value]) => ({
-        id: `${habitId}_${date}`, habit_id: habitId, user_id: userId, date, value: String(value),
-      }))))
-    await up('habit_entries', Object.entries(data.entries || {}).flatMap(([habitId, days]) =>
-      Object.entries(days).map(([date, e]) => ({
-        id: `${habitId}_${date}`, habit_id: habitId, user_id: userId, date,
-        note: e.note || '', checklist: e.checklist || [],
-      }))))
-    await up('todos', (data.todos || []).map(t => ({ ...t, user_id: userId })))
-    await up('countdowns', (data.countdowns || []).map(c => ({ ...c, user_id: userId })))
-    await up('goals', (data.goals || []).map(g => ({ ...g, user_id: userId })))
-    await up('wishlist', (data.wishlist || []).map(w => ({ ...w, user_id: userId })))
-    await up('planner', (data.planner || []).map(p => ({ ...p, user_id: userId })))
-    if (errors.length) return { ok: false, reason: errors.join('; ') }
-    return { ok: true }
+    const errors = await flushDeletes()
+    const up = async (table, rows) => {
+      for (let i = 0; i < rows.length; i += 500) {
+        const { error } = await supabase.from(table).upsert(rows.slice(i, i + 500), { onConflict: 'id' })
+        if (error) { errors.push(`${table}: ${error.message}`); return }
+      }
+    }
+    for (const t of LISTS) {
+      const old = new Map((prev?.[t] || []).map(x => [x.id, x]))
+      await up(t, (data[t] || []).filter(x => old.get(x.id) !== x).map(x => ({ ...x, user_id: userId })))
+    }
+    const changedDays = (name) => Object.entries(data[name] || {}).flatMap(([habitId, days]) =>
+      Object.entries(days).filter(([date, v]) => prev?.[name]?.[habitId]?.[date] !== v)
+        .map(([date, v]) => ({ id: logRowId(habitId, date), habit_id: habitId, user_id: userId, date, v })))
+    await up('habit_log', changedDays('log').map(({ v, ...r }) => ({ ...r, value: String(v) })))
+    await up('habit_entries', changedDays('entries').map(({ v, ...r }) => ({ ...r, note: v.note || '', checklist: v.checklist || [] })))
+    return errors.length ? { ok: false, reason: errors.join('; ') } : { ok: true }
   } catch (err) {
     return { ok: false, reason: err.message }
   }
 }
 
+// Supabase does NOT throw on HTTP errors (404, missing table…): it resolves with
+// { data: null, error }. On ANY error we return null so the caller never
+// mistakes a failed download for an empty account.
 export async function pullFromCloud(userId) {
   if (!supabase || !userId) return null
-  // Track whether ANY request errored. Supabase does NOT throw on HTTP errors
-  // (404, RLS, missing table) — it resolves with { data:null, error }. If we
-  // treated that as an empty account, a later merge would wipe local data.
-  // So on ANY error we return null → caller skips the destructive merge.
-  let failed = false
+  const PAGE = 1000 // Supabase returns at most 1000 rows per request
   const get = async (table) => {
-    try {
+    const all = []
+    for (let from = 0; ; from += PAGE) {
       const { data, error } = await supabase.from(table).select('*').eq('user_id', userId)
-      if (error) { failed = true; return [] }
-      return data || []
-    } catch {
-      failed = true
-      return []
+        .order('id').range(from, from + PAGE - 1)
+      if (error) throw new Error(error.message)
+      all.push(...(data || []))
+      if (!data || data.length < PAGE) return all
     }
   }
-  const [habits, logRows, entryRows, todos, countdowns, goals, wishlist, planner] = await Promise.all([
-    get('habits'), get('habit_log'), get('habit_entries'), get('todos'),
-    get('countdowns'), get('goals'), get('wishlist'), get('planner'),
-  ])
-  if (failed) return null   // unreliable pull — do not let it overwrite local
+  try {
+    const names = [...LISTS, 'habit_log', 'habit_entries']
+    const rows = Object.fromEntries(await Promise.all(names.map(async t => [t, await get(t)])))
+    const deleted = readDeleted() // read after the download: includes anything removed meanwhile
+    const alive = (t) => { const gone = new Set(deleted[t] || []); return rows[t].filter(r => !gone.has(r.id)) }
 
-  const log = {}
-  logRows.forEach(r => { (log[r.habit_id] = log[r.habit_id] || {})[r.date] = isNaN(+r.value) ? r.value : +r.value })
-  const entries = {}
-  entryRows.forEach(r => { (entries[r.habit_id] = entries[r.habit_id] || {})[r.date] = { note: r.note || '', checklist: r.checklist || [] } })
-  const strip = (arr) => arr.map(({ user_id, ...rest }) => rest)
-  return {
-    habits: strip(habits), log, entries,
-    todos: strip(todos), countdowns: strip(countdowns),
-    goals: strip(goals), wishlist: strip(wishlist), planner: strip(planner),
+    const log = {}, entries = {}
+    alive('habit_log').forEach(r => { (log[r.habit_id] = log[r.habit_id] || {})[r.date] = isNaN(+r.value) ? r.value : +r.value })
+    alive('habit_entries').forEach(r => { (entries[r.habit_id] = entries[r.habit_id] || {})[r.date] = { note: r.note || '', checklist: r.checklist || [] } })
+    const out = { log, entries }
+    LISTS.forEach(t => { out[t] = alive(t).map(({ user_id, ...rest }) => rest) })
+    return out
+  } catch {
+    return null
   }
 }
 
-export async function deleteFromCloud(table, id) {
-  if (!supabase) return
-  try { await supabase.from(table).delete().eq('id', id) } catch { /* ignore */ }
+// Combine this phone's data with the cloud copy. The phone always wins.
+export function mergeCloud(local, cloud) {
+  const out = { ...local }
+  LISTS.forEach(t => {
+    const mine = new Set(local[t].map(x => x.id))
+    const extra = cloud[t].filter(x => !mine.has(x.id))
+    if (extra.length) out[t] = [...local[t], ...extra]
+  })
+  ;['log', 'entries'].forEach(name => {
+    const m = { ...local[name] }
+    Object.entries(cloud[name]).forEach(([k, days]) => { m[k] = { ...days, ...(m[k] || {}) } })
+    out[name] = m
+  })
+  return out
 }

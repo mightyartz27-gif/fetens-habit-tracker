@@ -35,6 +35,28 @@ export function todayKey(d = new Date()) {
   return `${y}-${m}-${day}`
 }
 
+// Parse a YYYY-MM-DD key as LOCAL midnight. (new Date('2026-12-28') is parsed as
+// UTC and can land on the previous day in some timezones.)
+export function parseKey(key) {
+  const [y, m, d] = key.split('-').map(Number)
+  return new Date(y, m - 1, d)
+}
+
+// Calendar-day arithmetic on keys. Goes through Y/M/D, never through
+// milliseconds, so month ends, leap years and clock changes are all safe.
+export function addDays(key, n) {
+  const [y, m, d] = key.split('-').map(Number)
+  return todayKey(new Date(y, m - 1, d + n))
+}
+
+// Whole calendar days from key a to key b (positive when b is later).
+export function diffDays(a, b) {
+  const utc = (k) => { const [y, m, d] = k.split('-').map(Number); return Date.UTC(y, m - 1, d) }
+  return Math.round((utc(b) - utc(a)) / 86400000)
+}
+
+export const byStart = (a, b) => (a.start || '').localeCompare(b.start || '')
+
 // Monday-first day-of-week: returns 0=Mon .. 6=Sun
 export function mondayDow(date) {
   return (date.getDay() + 6) % 7
@@ -59,46 +81,47 @@ export function scheduledOn(habit, date) {
   }
 }
 
+// THE single source of truth for "was this habit done on this day?".
+// Home, Calendar, Reports, streaks and habit details all go through here.
+export function isDone(habit, log, dateK = todayKey()) {
+  const v = (log[habit.id] || {})[dateK]
+  if (v === 'done') return true
+  if (typeof v !== 'number') return false
+  return habit.goalType === 'Simple Check' ? v > 0 : v >= (habit.goalTarget || 1)
+}
+
+// What a day square means: 'done' | 'open' (planned, not done) |
+// 'rest' (habit not planned that day, or didn't exist yet) | 'future'
+export function dayStatus(habit, log, key, today = todayKey()) {
+  if (isDone(habit, log, key)) return 'done'
+  if (key > today) return 'future'
+  if (habit.createdAt && key < todayKey(new Date(habit.createdAt))) return 'rest'
+  return scheduledOn(habit, parseKey(key)) ? 'open' : 'rest'
+}
+
 // Current streak: count back from today over scheduled days
 export function currentStreak(habit, log) {
-  const days = log[habit.id] || {}
+  const today = todayKey()
   let streak = 0
-  const d = new Date()
-  for (let i = 0; i < 400; i++) {
-    if (scheduledOn(habit, d)) {
-      const k = todayKey(d)
-      const v = days[k]
-      const done = v === 'done' || (typeof v === 'number' && v > 0)
-      if (done) streak++
-      else if (i > 0) break // today not done yet is ok; a past miss breaks it
-      else if (!done && i === 0) { /* today pending, keep going */ }
-    }
-    d.setDate(d.getDate() - 1)
+  for (let i = 0, k = today; i < 1500; i++, k = addDays(k, -1)) {
+    if (!scheduledOn(habit, parseKey(k))) continue
+    if (isDone(habit, log, k)) streak++
+    else if (k !== today) break // today still pending is ok; a past miss ends it
   }
   return streak
 }
 
+// Longest streak over scheduled days (a weekend doesn't break a weekday habit)
 export function longestStreak(habit, log) {
-  const days = log[habit.id] || {}
-  const keys = Object.keys(days).filter(k => {
-    const v = days[k]
-    return v === 'done' || (typeof v === 'number' && v > 0)
-  }).sort()
-  let best = 0, run = 0, prev = null
-  keys.forEach(k => {
-    const cur = new Date(k)
-    if (prev && (cur - prev) === 86400000) run++
-    else run = 1
+  const keys = Object.keys(log[habit.id] || {}).filter(k => isDone(habit, log, k)).sort()
+  if (!keys.length) return 0
+  let best = 0, run = 0
+  for (let k = keys[0]; k <= keys[keys.length - 1]; k = addDays(k, 1)) {
+    if (!scheduledOn(habit, parseKey(k))) continue
+    run = isDone(habit, log, k) ? run + 1 : 0
     best = Math.max(best, run)
-    prev = cur
-  })
-  return best
-}
-
-export function isDone(habit, log, dateK = todayKey()) {
-  const v = (log[habit.id] || {})[dateK]
-  if (habit.goalType === 'Simple Check') return v === 'done'
-  return typeof v === 'number' && v >= (habit.goalTarget || 1)
+  }
+  return Math.max(best, 1)
 }
 
 export function progressValue(habit, log, dateK = todayKey()) {
@@ -144,10 +167,7 @@ export const GOAL_CATEGORIES = ['Yearly', 'Monthly', 'Personal', 'Health', 'Fina
 // Days between today and a date string (YYYY-MM-DD). Positive = future.
 export function daysUntil(dateStr) {
   if (!dateStr) return 0
-  const target = new Date(dateStr + 'T00:00:00')
-  const now = new Date()
-  const midnight = new Date(now.getFullYear(), now.getMonth(), now.getDate())
-  return Math.round((target - midnight) / 86400000)
+  return diffDays(todayKey(), dateStr)
 }
 
 // Does a todo fall on a given date? Handles repeats.

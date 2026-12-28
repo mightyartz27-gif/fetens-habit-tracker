@@ -216,3 +216,20 @@ STILL TODO: live re-verify after Netlify VITE_SUPABASE_URL fix + redeploy (#1 bl
 - Unused imports cleaned (Award, Sparkles, Trophy, Flame, TrendingUp).
 - Image rendering in the test harness was flaky this session; verified Reports via DOM
   assertions instead (cell counts, day labels, filled-state, live update). All passed.
+
+## SESSION 5 (2026-12-28) — statistics, events, calendar, cycle
+Root causes and fixes:
+- Events "not appearing": saved on the wrong date. `plannerDate` was set once at launch and never
+  refreshed, so an app left open kept pre-filling an old day. Now `useToday()` + one shared `calDate`.
+  Saving opens the calendar on the event's day. Form validates and blocks double taps.
+- Month stats: squares had no weekday alignment and "not planned" looked like "missed".
+- Year stats: grid opened on January, recent weeks were off-screen. Opens on the current week.
+- All history reads go through `isDone` / `dayStatus` in helpers.js. Date maths uses Y-M-D keys
+  (`parseKey`, `addDays`, `diffDays`), never milliseconds.
+- Un-checked days / deleted items came back from the cloud. Deletions are queued in
+  `feten_deleted_v1` until the cloud confirms them. Downloads are paged (>1000 rows).
+- Orange dots meant "some habits done that day". Removed. A calendar dot now means "event".
+- HabitsPage called a hook inside .map(): blank screen when the habit count changed. Fixed.
+- "Synced" was shown even when sync failed. Now "Not backed up".
+Cycle: src/cycle.jsx, key `feten_cycle_v1`, on the device only. The next date is computed, never stored.
+Files: calendar.jsx, reports.jsx, cycle.jsx, useToday.js are new.
