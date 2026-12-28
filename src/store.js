@@ -181,3 +181,42 @@ export function mergeCloud(local, cloud) {
   })
   return out
 }
+
+// ---------- Restore from an exported file ----------
+// Reads a feten-backup.json made by "Export my data" (any version of the app).
+// Returns null if the file isn't one of ours.
+export function readBackup(text) {
+  let f
+  try { f = JSON.parse(text) } catch { return null }
+  const isMap = (x) => !!x && typeof x === 'object' && !Array.isArray(x)
+  if (!isMap(f) || !Array.isArray(f.habits) || !isMap(f.log)) return null
+  const out = {}
+  LISTS.forEach(t => { out[t] = (Array.isArray(f[t]) ? f[t] : []).filter(x => isMap(x) && x.id) })
+  ;['log', 'entries'].forEach(n => {
+    out[n] = Object.fromEntries(Object.entries(isMap(f[n]) ? f[n] : {}).filter(([, days]) => isMap(days)))
+  })
+  const periods = Array.isArray(f.cycle?.periods) ? f.cycle.periods.filter(x => x?.id && x?.start) : []
+  out.cycle = periods.length ? { ...DEFAULT_CYCLE, ...f.cycle, periods } : null
+  return out
+}
+
+// Adds the file to what's already here. Nothing here is replaced or removed.
+export function mergeBackup(local, file) {
+  const { cycle, ...rest } = file
+  const out = mergeCloud(local, rest)
+  if (cycle && !local.cycle.periods.length) out.cycle = cycle
+  LISTS.forEach(t => unmarkDeleted(t, file[t].map(x => x.id)))
+  unmarkDeleted('habit_log', Object.entries(file.log).flatMap(([h, days]) => Object.keys(days).map(d => logRowId(h, d))))
+  return out
+}
+
+// Which cloud account do these habits belong to? Lets a restored phone carry on
+// with its old account, so items missing from the file come back from the cloud.
+export async function findAccount(habitIds) {
+  if (!supabase || !habitIds.length) return null
+  try {
+    const { data } = await supabase.from('habits').select('user_id').in('id', habitIds).limit(50)
+    const ids = [...new Set((data || []).map(r => r.user_id))]
+    return ids.length === 1 ? ids[0] : null
+  } catch { return null }
+}

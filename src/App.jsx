@@ -9,7 +9,7 @@ import {
 } from './helpers'
 import {
   loadLocal, saveLocal, syncEnabled, pushToCloud, pullFromCloud, mergeCloud,
-  markDeleted, unmarkDeleted, logRowId,
+  markDeleted, unmarkDeleted, logRowId, readBackup, mergeBackup, findAccount,
 } from './store'
 import { useToday } from './useToday'
 import CalendarPage from './calendar'
@@ -156,10 +156,10 @@ export default function App() {
   /* ---------- cloud sync ---------- */
   const uploaded = useRef(null) // data as of the last successful upload
   const busy = useRef(false)
-  const again = useRef(false) // something changed while a sync was running
+  const again = useRef(null) // a sync asked for while another was running
   const doSync = useCallback(async ({ pull = true } = {}) => {
     if (!syncEnabled || !navigator.onLine) return
-    if (busy.current) { again.current = true; return }
+    if (busy.current) { again.current = { pull: pull || !!again.current?.pull }; return }
     busy.current = true
     setSyncing(true)
     let userId = localStorage.getItem('callen_uid')
@@ -183,9 +183,9 @@ export default function App() {
     setSyncFailed(!ok)
     setSyncing(false)
     busy.current = false
-    const rerun = again.current && ok // on failure wait for the next change, relaunch or tap
-    again.current = false
-    if (rerun) doSync({ pull: false })
+    const rerun = ok && again.current // on failure wait for the next change, relaunch or tap
+    again.current = null
+    if (rerun) doSync(rerun)
   }, [update]) // eslint-disable-line
 
   useEffect(() => { if (online) doSync() }, [online, doSync])
@@ -200,6 +200,19 @@ export default function App() {
     document.addEventListener('visibilitychange', onShow)
     return () => { clearTimeout(t); document.removeEventListener('visibilitychange', onShow) }
   }, [data, doSync])
+
+  // Restore a feten-backup.json. Returns a message for the user.
+  const restoreFile = async (file) => {
+    const backup = readBackup(await file.text().catch(() => ''))
+    if (!backup) return { ok: false, text: "This file isn't a Feten backup. Choose the file called feten-backup.json." }
+    const account = await findAccount(backup.habits.map(h => h.id))
+    if (!update(cur => mergeBackup(cur, backup))) return { ok: false, text: "Couldn't save on this phone. Free up some storage and try again." }
+    if (account) localStorage.setItem('callen_uid', account)
+    uploaded.current = null // send everything again
+    doSync()
+    const checks = Object.values(backup.log).reduce((n, days) => n + Object.keys(days).length, 0)
+    return { ok: true, text: `Restored: ${backup.habits.length} habits, ${checks} checked days, ${backup.todos.length} to-dos, ${backup.goals.length} goals.` }
+  }
 
   /* ---------- habit history ---------- */
   const doneValue = (habit) => habit.goalType === 'Simple Check' ? 'done' : (habit.goalTarget || 1)
@@ -379,7 +392,7 @@ export default function App() {
           onOpenProfile={() => setTab('profile')}
         />
       )}
-      {tab === 'profile' && <Profile user={USER} data={data} online={online} syncFailed={syncFailed} lastSync={lastSync} />}
+      {tab === 'profile' && <Profile user={USER} data={data} onRestore={restoreFile} online={online} syncFailed={syncFailed} lastSync={lastSync} />}
 
       <button className="fab" onClick={() => { setChooser(true); haptic() }} aria-label="Create"><Plus size={28} color="#fff" strokeWidth={2.5} /></button>
 
@@ -592,8 +605,9 @@ function MorePage({ cyclePage, habits, log, todos, countdowns, goals, wishlist, 
 }
 
 /* ============================================================ PROFILE ============================================================ */
-function Profile({ user, data, online, syncFailed, lastSync }) {
+function Profile({ user, data, onRestore, online, syncFailed, lastSync }) {
   const { habits, log } = data
+  const [result, setResult] = useState(null)
   const active = habits.filter(h => !h.archived)
   const totalDone = active.reduce((sum, h) => sum + Object.keys(log[h.id] || {}).filter(k => isDone(h, log, k)).length, 0)
   const bestEver = active.reduce((mx, h) => Math.max(mx, longestStreak(h, log)), 0)
@@ -621,6 +635,18 @@ function Profile({ user, data, online, syncFailed, lastSync }) {
         <Row label="Storage" value="On this device" last />
       </div>
       <button className="btn-ghost" style={{ width: '100%' }} onClick={exportData}>Export my data</button>
+      <label className="btn-ghost" style={{ display: 'block', textAlign: 'center', marginTop: 10, cursor: 'pointer' }}>
+        Restore from a file
+        <input type="file" accept=".json,application/json" className="visually-hidden"
+          onChange={async (e) => {
+            const input = e.target, file = input.files[0]
+            if (!file) return
+            setResult({ ok: true, text: 'Restoring…' })
+            setResult(await onRestore(file))
+            input.value = ''
+          }} />
+      </label>
+      {result && <p role="status" className="t-help" style={{ textAlign: 'center', marginTop: 12, color: result.ok ? 'var(--text)' : 'var(--error)' }}>{result.text}</p>}
       <p className="t-caption" style={{ textAlign: 'center', marginTop: 24 }}>Feten's Habit Tracker · works offline, syncs when connected</p>
     </div>
   )
